@@ -29,6 +29,7 @@ import torch
 # 显式编译期配置，由 build_r6_candidates.py 改写，运行期不自适应。
 RUN_R6_DOT_PRECISION = "hf32"
 RUN_R6_BLOCK_SIZES = (64, 128, 64)
+RUN_R6_X_TRANS = False
 
 DOT_PRECISIONS = ("ieee", "hf32")
 
@@ -76,6 +77,7 @@ if triton is not None:
         BLOCK_SIZE_N: tl.constexpr,
         BLOCK_SIZE_K: tl.constexpr,
         HF32: tl.constexpr,
+        X_TRANS: tl.constexpr,
     ):
         pid_c = tl.program_id(1).to(tl.int64)
         pid_h = tl.program_id(2)
@@ -117,9 +119,22 @@ if triton is not None:
             acc = tl.zeros((BLOCK_SIZE_M, BLOCK_SIZE_N), tl.float32)
             for offset in range(0, length, BLOCK_SIZE_K):
                 valid_k = k < length - offset
-                x = tl.load(
-                    x_ptrs, mask=(m[:, None] < hdim) & valid_k[None, :], other=0.0
-                ).to(tl.float32)
+                if X_TRANS:
+                    # x 以 [k, m] 载入：最后一维 m 步长为 1，可向量化/合并访存。
+                    # 原路径的 [m, k] tile 最后一维是 k（步长 nheads*headdim），
+                    # 无法向量化，是本 kernel 唯一非合并的访存。
+                    xt = tl.load(
+                        x_ptr
+                        + (offset + k)[:, None] * stride_x_seqlen
+                        + m[None, :] * stride_x_hdim,
+                        mask=valid_k[:, None] & (m[None, :] < hdim),
+                        other=0.0,
+                    ).to(tl.float32)
+                    x = tl.trans(xt)
+                else:
+                    x = tl.load(
+                        x_ptrs, mask=(m[:, None] < hdim) & valid_k[None, :], other=0.0
+                    ).to(tl.float32)
                 b = tl.load(
                     b_ptrs, mask=(n[None, :] < dstate) & valid_k[:, None], other=0.0
                 ).to(tl.float32)
@@ -194,6 +209,7 @@ def r6_chunk_state_fwd(
     *,
     dot_precision: str = RUN_R6_DOT_PRECISION,
     block_sizes=RUN_R6_BLOCK_SIZES,
+    x_trans: bool = RUN_R6_X_TRANS,
     states: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     """FP32 chunk-state 前向；乘加走 cube，精度档由 dot_precision 决定。"""
@@ -257,6 +273,7 @@ def r6_chunk_state_fwd(
         BLOCK_SIZE_N=block_n,
         BLOCK_SIZE_K=block_k,
         HF32=(dot_precision == "hf32"),
+        X_TRANS=x_trans,
     )
     return states
 
