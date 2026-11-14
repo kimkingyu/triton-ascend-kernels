@@ -2,12 +2,22 @@
 
 当前生产采用 **R7 `x_trans`：FP32 dot/scale/累加/输出，tile `(64,128,32)`，静态 K 上界、constexpr strides**。源码 SHA-256 为 `b9f61576d8a31e17a8753ab129272c580cd01623394ec237903f1b88efa8caf6`，与真实 NPU 对照中的候选字节一致。只改变 `x` 的载入布局，不增加 shape 门槛；没有采用向量小 chunk 分支、HF32 或混合精度。
 
-**本版已通过本地真实 NPU 的 14/14 正确性检查；尚未运行本版官方 CLI 评分或正式提交，也未创建 Git 提交。**下文 1.55× / 1.67× 是历史源码 `69dde64eb63dc48da6bde5c4ca312d43c76784d753f82e18d66f1abde2feb604` 的官方公开例自测，不是本版成绩；历史高分基线与原始证据继续保留。
+**本版已通过本地真实 NPU 的 14/14 正确性检查，并于 2026-11-14 21:51:22 提交平台（记录 id 6946，待评分）；源码已纳入 Git。**下文 1.55× / 1.67× 是历史源码 `69dde64eb63dc48da6bde5c4ca312d43c76784d753f82e18d66f1abde2feb604` 的官方公开例自测，不是本版成绩；历史高分基线与原始证据继续保留。
+
+## 来源与生态关系
+
+本仓是**独立开发仓**，不是任何华为官方仓的 fork，与下列仓库没有 fork 血缘或推送权限关系，仅作接口与生态引用。
+
+- 算子语义对齐 vLLM `ssd_chunk_state._chunk_state_fwd` 与 Mamba-2 SSD 的 intra-chunk state 步骤，接口约定遵循昇腾 Triton（[triton-ascend](https://github.com/Ascend/triton-ascend)）的算子开发与 `tl.dot` 精度约定。该仓为 GitCode 的镜像，实际上游在 `gitcode.com/ascend/triton-ascend`。
+- 同生态的已调优算子示例见 [Ascend/triton-ascend-ops](https://github.com/Ascend/triton-ascend-ops)（`src/`、`tutorial/`）。本仓尚未按该仓目录规范重构，未向其提交 PR。
+- 本仓对应赛题：昇腾 Triton 算子开发挑战赛 ·（中级）Mamba-2 分块状态算子。比赛正式交付路径为 GitCode 仓 `Ascend/triton-ascend-kernels` 的 `experimental` 分支，该仓在 GitHub 上无对应镜像。
+
+测量与调试证据保存在开发工作区的 `.narrafork/` 目录，**不随本仓发布**；下文以文件名提及的 CSV、zip 均指该本地归档。
 
 ## 当前版本：R7 本地设备对照（非官方评分）
 
-- 正确性：14/14 PASS，包括非连续输入、尾块、空块、两条公开例及非法 GQA 比例拒绝。依据为 [correctness-public.csv](.narrafork/artifacts/r7-evidence-001/r7-work-003/correctness-public.csv)。
-- 两条公开例采用真实设备 profiler，预热 3 次、每段采样 10 次、两轮 baseline-before / candidate / baseline-after 对照。结果来自 [public-profile.csv](.narrafork/artifacts/r7-evidence-001/r7-work-003/public-profile.csv)：
+- 正确性：14/14 PASS，包括非连续输入、尾块、空块、两条公开例及非法 GQA 比例拒绝。依据为本地归档 `correctness-public.csv`。
+- 两条公开例采用真实设备 profiler，预热 3 次、每段采样 10 次、两轮 baseline-before / candidate / baseline-after 对照。结果来自本地归档 `public-profile.csv`：
 
 | 公开例 | 冻结基线设备耗时 ms | 本版设备耗时 ms | 相对冻结基线 | 最大轮内基线漂移 |
 | --- | ---: | ---: | ---: | ---: |
@@ -16,9 +26,9 @@
 
 这里的基线固定为源码 `7f6b7285fd3af71ff2f073ef8d5d71a29691f2dc59db47b4275b53777e997750`，**不是官方 golden，也不是历史 69dde 高分版本**。表中比值不能当成官方加速比或排行榜分数；两轮基线漂移仍须保留，不能据此宣称跨环境稳定性。
 
-[device-profile.csv](.narrafork/artifacts/r7-evidence-001/r7-work-003/device-profile.csv) 的七例性能集合只有五例完成有效对照：`main_k8`、`main_k16` 的 `x_trans` 正确性通过，但冻结基线出现非有限输出，二者未形成性能对照，整套七例平均值因此被拒绝。不能把 14/14 正确性通过写成全部性能通过。
+本地归档 `device-profile.csv` 的七例性能集合只有五例完成有效对照：`main_k8`、`main_k16` 的 `x_trans` 正确性通过，但冻结基线出现非有限输出，二者未形成性能对照，整套七例平均值因此被拒绝。不能把 14/14 正确性通过写成全部性能通过。
 
-原始 [r7-evidence-001.zip](.narrafork/artifacts/r7-evidence-001.zip) SHA-256 为 `1b6f79f402bef6670592709a40c92e6f4291ee028bbf021c0054edfac406b5b3`。本版保留完整原始失败与 profiler 数据，不修改官方定义或容差。
+原始归档 `r7-evidence-001.zip` SHA-256 为 `1b6f79f402bef6670592709a40c92e6f4291ee028bbf021c0054edfac406b5b3`。本版保留完整原始失败与 profiler 数据，不修改官方定义或容差。
 
 ## 历史官方 CLI 实测（2026-11-13，69dde 合并访存版本）
 
