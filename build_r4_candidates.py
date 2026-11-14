@@ -11,7 +11,10 @@ from pathlib import Path
 from build_solution import build_solution, configure_source
 
 HERE = Path(__file__).resolve().parent
+# R4 于 R3b 快照上构建。2026-11-13 合入已验证的 X_TRANS 合并载入后，生产
+# kernel.py 已不再是 R3b，因此这里改为从冻结归档读取 R3b，而不是读活生产文件。
 R3B_SHA256 = "0267bf201d47b9b4832a50ab46cac65a7462f15db7904733fa79e7256ff1e1da"
+R3B_SNAPSHOT = HERE.parents[4] / ".narrafork/artifacts/chunk-state-solution.json"
 SPECS = (
     ("r3b_control", (64, 128, 32), False, False),
     ("fp32_k64", (64, 128, 64), False, False),
@@ -24,6 +27,16 @@ SPECS = (
 
 def source_hash(content):
     return hashlib.sha256(content.encode("utf-8")).hexdigest()
+
+
+def r3b_source_bytes():
+    """Read the frozen R3b snapshot; R4 candidates are pinned to that baseline."""
+    raw = R3B_SNAPSHOT.read_bytes()
+    payload = json.loads(raw.decode("utf-8"))
+    frozen = payload["sources"][0]["content"].encode("utf-8")
+    if hashlib.sha256(frozen).hexdigest() != R3B_SHA256:
+        raise ValueError("Frozen R3b snapshot no longer matches its pinned hash")
+    return frozen
 
 
 def write_json(path, value):
@@ -112,15 +125,15 @@ def candidate_records(source):
     return records
 
 
-def build_candidates(output_dir, *, source_path=HERE / "kernel.py", dry_run=False):
+def build_candidates(output_dir, *, source_path=None, dry_run=False):
     output_dir = Path(output_dir).resolve()
     if output_dir.exists():
         raise FileExistsError(f"Refusing existing output: {output_dir}")
     if not output_dir.parent.is_dir():
         raise ValueError("Output parent must exist")
-    raw = Path(source_path).read_bytes()
+    raw = r3b_source_bytes() if source_path is None else Path(source_path).read_bytes()
     if hashlib.sha256(raw).hexdigest() != R3B_SHA256:
-        raise ValueError("Production file bytes differ from frozen R3b")
+        raise ValueError("Baseline bytes differ from frozen R3b")
     source = raw.decode("utf-8")
     records = candidate_records(source)
     manifest = {

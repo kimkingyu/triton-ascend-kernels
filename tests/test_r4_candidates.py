@@ -25,7 +25,7 @@ def built(tmp_path):
 
 @pytest.mark.parametrize("spec", builder.SPECS, ids=[s[0] for s in builder.SPECS])
 def test_six_transforms_preserve_contract(spec):
-    original = (builder.HERE / "kernel.py").read_text(encoding="utf-8")
+    original = builder.r3b_source_bytes().decode("utf-8")
     result = builder.transform_source(original, spec)
     tree = ast.parse(result)
     constants = {
@@ -82,7 +82,7 @@ def test_manifest_and_no_source_modifications(built):
     assert manifest["npu_tested"] is False
     assert manifest["official_ast_checked"] is False
     assert (
-        hashlib.sha256((builder.HERE / "kernel.py").read_bytes()).hexdigest()
+        hashlib.sha256(builder.r3b_source_bytes()).hexdigest()
         == builder.R3B_SHA256
     )
     records = runner.validate_candidates(directory)
@@ -93,7 +93,7 @@ def test_manifest_and_no_source_modifications(built):
 
 
 def test_unknown_source_or_spec_fails():
-    original = (builder.HERE / "kernel.py").read_text(encoding="utf-8")
+    original = builder.r3b_source_bytes().decode("utf-8")
     with pytest.raises(ValueError, match="verified R3b"):
         builder.transform_source(original + "\n", builder.SPECS[0])
     with pytest.raises(ValueError, match="Unknown candidate"):

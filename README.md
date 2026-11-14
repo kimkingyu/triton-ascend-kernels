@@ -1,10 +1,48 @@
-# Mamba-2 chunk_state_fwd：R3b 完整精度优化版
+# Mamba-2 chunk_state_fwd：FP32 完整精度 + 合并访存优化版
 
-当前默认采用 **FP32 dot/scale/累加/输出，tile `(64,128,32)`**。源码 SHA-256 为 `0267bf201d47b9b4832a50ab46cac65a7462f15db7904733fa79e7256ff1e1da`，与真实 NPU 测试通过的候选逐字一致。
+当前生产采用 **R7 `x_trans`：FP32 dot/scale/累加/输出，tile `(64,128,32)`，静态 K 上界、constexpr strides**。源码 SHA-256 为 `b9f61576d8a31e17a8753ab129272c580cd01623394ec237903f1b88efa8caf6`，与真实 NPU 对照中的候选字节一致。只改变 `x` 的载入布局，不增加 shape 门槛；没有采用向量小 chunk 分支、HF32 或混合精度。
 
-**已完成官方 NPU KernelBench 两条公开例自测：正确性均 PASSED，但当前 R3b 比官方参考慢。**这是官方源码公开例自测，不是排行榜或最终复审。没有修改官方容差，没有跳过失败用例，也没有自动提交作品、commit 或 push。
+**本版已通过本地真实 NPU 的 14/14 正确性检查；尚未运行本版官方 CLI 评分或正式提交，也未创建 Git 提交。**下文 1.55× / 1.67× 是历史源码 `69dde64eb63dc48da6bde5c4ca312d43c76784d753f82e18d66f1abde2feb604` 的官方公开例自测，不是本版成绩；历史高分基线与原始证据继续保留。
 
-## 官方 CLI 实测（2026-11-12 云端本地时间）
+## 当前版本：R7 本地设备对照（非官方评分）
+
+- 正确性：14/14 PASS，包括非连续输入、尾块、空块、两条公开例及非法 GQA 比例拒绝。依据为 [correctness-public.csv](.narrafork/artifacts/r7-evidence-001/r7-work-003/correctness-public.csv)。
+- 两条公开例采用真实设备 profiler，预热 3 次、每段采样 10 次、两轮 baseline-before / candidate / baseline-after 对照。结果来自 [public-profile.csv](.narrafork/artifacts/r7-evidence-001/r7-work-003/public-profile.csv)：
+
+| 公开例 | 冻结基线设备耗时 ms | 本版设备耗时 ms | 相对冻结基线 | 最大轮内基线漂移 |
+| --- | ---: | ---: | ---: | ---: |
+| chunkstate-001 | 5.734304 | 0.134659 | 42.58× | 12.94% |
+| chunkstate-002 | 48.298826 | 1.000918 | 48.25× | 4.52% |
+
+这里的基线固定为源码 `7f6b7285fd3af71ff2f073ef8d5d71a29691f2dc59db47b4275b53777e997750`，**不是官方 golden，也不是历史 69dde 高分版本**。表中比值不能当成官方加速比或排行榜分数；两轮基线漂移仍须保留，不能据此宣称跨环境稳定性。
+
+[device-profile.csv](.narrafork/artifacts/r7-evidence-001/r7-work-003/device-profile.csv) 的七例性能集合只有五例完成有效对照：`main_k8`、`main_k16` 的 `x_trans` 正确性通过，但冻结基线出现非有限输出，二者未形成性能对照，整套七例平均值因此被拒绝。不能把 14/14 正确性通过写成全部性能通过。
+
+原始 [r7-evidence-001.zip](.narrafork/artifacts/r7-evidence-001.zip) SHA-256 为 `1b6f79f402bef6670592709a40c92e6f4291ee028bbf021c0054edfac406b5b3`。本版保留完整原始失败与 profiler 数据，不修改官方定义或容差。
+
+## 历史官方 CLI 实测（2026-11-13，69dde 合并访存版本）
+
+| 公开例 | 候选耗时 ms | 参考耗时 ms | 官方加速比 | 状态 |
+| --- | ---: | ---: | ---: | --- |
+| chunkstate-001 | 2.883303 | 4.473168 | 1.551404× | PASSED |
+| chunkstate-002 | 21.378047 | 35.758892 | 1.672692× | PASSED |
+
+正式两例最大绝对误差分别为 1.66893e-6、1.90735e-6；matmul demo 两例也均通过。同一实例、同一 `step_trace_time.csv` 口径，为官方 profiler 的 Computing 时间。
+
+## 历史 69dde 版本相对 R3b 的提升
+
+| 公开例 | R3b | 历史 69dde 版本 | 变化 |
+| --- | ---: | ---: | ---: |
+| chunkstate-001 | 0.401600× | 1.551404× | 3.86× |
+| chunkstate-002 | 0.439876× | 1.672692× | 3.80× |
+
+历史 69dde 版本将 `x` 从 `[BLOCK_M, BLOCK_K]` 改为 `[BLOCK_K, BLOCK_M]` 载入后再 `tl.trans` 转回，当时仅在 `stride_x_hdim==1`、`chunk_size>=BLOCK_K`、`hdim%BLOCK_M==0`、`dstate%BLOCK_N==0` 时启用。本版 R7 不继承这些门槛：统一采用转置载入，按原 stride 寻址，以 `valid_k[:, None] & (m[None, :] < hdim)` 完整掩码保护小 chunk、尾块及非整 tile；连续 `m` 时可合并访存，非连续输入仍使用真实步长。循环固定为 `range(0, chunk_size, BLOCK_SIZE_K)`，16 个 stride 参数保持 `tl.constexpr`，不读取测试编号、seed 或输入值。
+
+## 历史 profiler 观察（不作为本版 lowering 结论）
+
+历史 `chunkstate-002` 的 `kernel_details.csv` 记录 `MIX_AIC`、`Block Dim=1024`、`HF32 Eligible=YES`、`aic_mac_ratio=0.004`、`aiv_scalar_ratio=0.985`，提示当时源码/编译配置存在标量或控制路径开销。这些计数器可能重叠，不能直接解读为可相加的时间占比，更不能推导所有 FP32 `ieee` dot 必然标量化、改访存无收益。R7 仍保留 `ieee`，转置载入已有独立设备对照收益。历史 tile 扫描和 `BLOCK_K>=128` 的 `BiShengHIR pipeline` 失败也仅适用于当时环境，不证明本版全局最优；`HF32 Eligible=YES` 不代表启用 HF32，本版没有采用 HF32。
+
+## 上一版（R3b）官方 CLI 实测（2026-11-12，供对照）
 
 | 公开例 | 候选耗时 ms | 参考耗时 ms | 官方加速比 | 状态 |
 | --- | ---: | ---: | ---: | --- |
@@ -89,7 +127,7 @@ H 必须是 G 的整数倍，`group(h)=h//(H/G)`。本算子只计算 chunk 局�
 - `run_official_cases.py`：简单真实 NPU 检查入口，不是官方评分器。
 - `run_kernelbench.py`：调用未改动的官方 `npu-kernelbench eval` 的启动器，不实现替代评分。
 - `sweep_configs.py`：tile/精度候选枚举与本地可验证检查工具，见下节。
-- `assets.png`：当前 R3b 原始 Notebook 截图，不是绘制的模拟结果。
+- `assets.png`：历史 R3b 原始 Notebook 截图，不是本版结果或绘制的模拟结果。
 
 ## tile / 精度扫描（本地只做可验证部分，延迟待 NPU）
 
@@ -103,7 +141,7 @@ H 必须是 G 的整数倍，`group(h)=h//(H/G)`。本算子只计算 chunk 局�
 
 **更正历史结论**：早期扫描工具把JSON而非.py传给官方扫描器，后者直接跳过，因此“108组全过官方AST”无效。已加入真实黑名单ctypes/vllm负向测试并修复；R3b本身的单独.py检查及真实官方CLI通过不受影响。默认SDK缺失曾是 `HERE.parents[5]` 层级写错，现为 `parents[4]`；先前归咎Git Bash中文路径没有依据。Windows扫描器默认文本编码与UTF-8可能不同，现分别记录物化字节哈希与规范UTF-8源码哈希并严格读回。
 
-工具仍不计时、不判数值精度、不选优。生产默认保持已验证的FP32 `(64,128,32)`，直到独立候选完成真实官方测试和边界回归。
+扫描工具仍不计时、不判数值精度、不选优。当前生产已采用本地真实 NPU 验证的 R7 `x_trans`，保持 FP32 `(64,128,32)`；本版官方 CLI 验证与正式提交尚未完成，不能沿用历史官方成绩作为本版验收。
 
 ## R4：六候选已完成真机验证，保留为实验结果
 
@@ -144,10 +182,10 @@ H 必须是 G 的整数倍，`group(h)=h//(H/G)`。本算子只计算 chunk 局�
 - `r3b-benchmark.json`：修复版完整原始样本、事件区间、环境、源码哈希及4组回归。
 - `benchmark-r3b-measured.py`：与云端实测 SHA 一致的脚本快照。
 - `chunk-state-solution-r3b-fp32-n128.json`：与实测选中包逐字一致的冻结文件。
-- `chunk-state-solution.json`：当前推荐上传包；生产源码相同，仅使用中性的包描述。
+- `chunk-state-solution.json`：历史推荐上传包，不视为当前 R7 生产源码的打包或验收证据。
 - R1/R2旧报告和旧截图仍保留；不能把旧证据当成新源码的验证。
 
-原始报告均回传后核验完整 SHA-256，不是手工改写测量数值。IR缓存观察目前没有得到可用文件，因此没有虚构 IR 或纯设备 profiler 结论。
+历史原始报告均回传后核验完整 SHA-256，不是手工改写测量数值。该阶段 IR 缓存观察未得到可用文件，没有据此虚构 IR 或设备结论；R7 的本地设备 profiler 数据单列于文首，仍不据此推断未核实的具体 lowering。
 
 ## 本地验证与打包
 
@@ -181,7 +219,7 @@ SOLUTION=/opt/atomgit/my-chunk-state/solution.json
 python "$RUNNER" --sdk "$SDK" --topic "$SDK/tests/samples/matmul_triton" --solution "$SDK/tests/samples/matmul_triton/solution.json" --output-dir /opt/atomgit/demo-official-001 --demo
 
 # 仅在 demo 真正通过后再运行正式题。
-python "$RUNNER" --sdk "$SDK" --topic "$TOPIC" --solution "$SOLUTION" --output-dir /opt/atomgit/chunk-official-001 --expect-source-sha256 0267bf201d47b9b4832a50ab46cac65a7462f15db7904733fa79e7256ff1e1da
+python "$RUNNER" --sdk "$SDK" --topic "$TOPIC" --solution "$SOLUTION" --output-dir /opt/atomgit/chunk-official-001 --expect-source-sha256 69dde64eb63dc48da6bde5c4ca312d43c76784d753f82e18d66f1abde2feb604
 ```
 
 加 `--dry-run` 只核对输入并打印命令，不创建结果目录、不启动 CLI、不探测 NPU。实际运行会保存 `run.json`、输入快照、配置、stdout/stderr、官方日志、traces.jsonl、HTML、work 和 profile 目录，并计算文件 SHA-256。**退出码0不是通过凭据**：启动器还要求 UUID 完整且无重复、每条 PASSED、正确性字段有效、参考/候选耗时和加速比均为有限正数；异常、缺报告或不完整覆盖均判失败。

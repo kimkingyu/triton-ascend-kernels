@@ -294,11 +294,11 @@ def test_regression_report_checks_actual_r5_configuration(tmp_path):
     assert not runner.regression_check(path, entry, {"returncode": 0})["passed"]
 
 
-def test_production_kernel_is_untouched():
+def test_production_kernel_matches_adopted_verified_source():
     production = Path(r5_kernel.__file__).resolve().parent / "kernel.py"
     assert (
         hashlib.sha256(production.read_bytes()).hexdigest()
-        == "0267bf201d47b9b4832a50ab46cac65a7462f15db7904733fa79e7256ff1e1da"
+        == "b9f61576d8a31e17a8753ab129272c580cd01623394ec237903f1b88efa8caf6"
     )
 
 

@@ -35,23 +35,23 @@ if triton is not None:
         hdim: tl.constexpr,
         dstate: tl.constexpr,
         chunk_size: tl.constexpr,
-        seqlen,
+        seqlen: tl.constexpr,
         nheads_ngroups_ratio: tl.constexpr,
-        stride_x_seqlen: tl.int64,
-        stride_x_head: tl.int64,
+        stride_x_seqlen: tl.constexpr,
+        stride_x_head: tl.constexpr,
         stride_x_hdim: tl.constexpr,
-        stride_b_seqlen: tl.int64,
-        stride_b_head: tl.int64,
+        stride_b_seqlen: tl.constexpr,
+        stride_b_head: tl.constexpr,
         stride_b_dstate: tl.constexpr,
-        stride_states_chunk: tl.int64,
-        stride_states_head: tl.int64,
-        stride_states_hdim: tl.int64,
+        stride_states_chunk: tl.constexpr,
+        stride_states_head: tl.constexpr,
+        stride_states_hdim: tl.constexpr,
         stride_states_dstate: tl.constexpr,
-        stride_dt_head: tl.int64,
-        stride_dt_chunk: tl.int64,
+        stride_dt_head: tl.constexpr,
+        stride_dt_chunk: tl.constexpr,
         stride_dt_csize: tl.constexpr,
-        stride_dA_cs_head: tl.int64,
-        stride_dA_cs_chunk: tl.int64,
+        stride_dA_cs_head: tl.constexpr,
+        stride_dA_cs_chunk: tl.constexpr,
         stride_dA_cs_csize: tl.constexpr,
         BLOCK_SIZE_M: tl.constexpr,
         BLOCK_SIZE_N: tl.constexpr,
@@ -90,7 +90,7 @@ if triton is not None:
             zeros = tl.zeros((BLOCK_SIZE_M, BLOCK_SIZE_N), tl.float32)
             tl.store(output_ptrs, zeros.to(states_ptr.dtype.element_ty), mask=out_mask)
         else:
-            x_ptrs = x_ptr + m[:, None] * stride_x_hdim + k[None, :] * stride_x_seqlen
+            x_ptrs = x_ptr + k[:, None] * stride_x_seqlen + m[None, :] * stride_x_hdim
             b_ptrs = b_ptr + k[:, None] * stride_b_seqlen + n[None, :] * stride_b_dstate
             dt_ptrs = dt_ptr + k * stride_dt_csize
             da_ptrs = dA_cumsum_ptr + k * stride_dA_cs_csize
@@ -98,11 +98,11 @@ if triton is not None:
                 tl.float32
             )
             acc = tl.zeros((BLOCK_SIZE_M, BLOCK_SIZE_N), tl.float32)
-            for offset in range(0, length, BLOCK_SIZE_K):
+            for offset in range(0, chunk_size, BLOCK_SIZE_K):
                 valid_k = k < length - offset
-                x = tl.load(
-                    x_ptrs, mask=(m[:, None] < hdim) & valid_k[None, :], other=0.0
-                )
+                x = tl.trans(tl.load(
+                    x_ptrs, mask=valid_k[:, None] & (m[None, :] < hdim), other=0.0
+                ))
                 b = tl.load(
                     b_ptrs, mask=(n[None, :] < dstate) & valid_k[:, None], other=0.0
                 ).to(tl.float32)

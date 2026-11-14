@@ -153,14 +153,16 @@ def test_frozen_r2_packet_is_not_modified():
         hashlib.sha256(path.read_bytes()).hexdigest()
         == "467dcea62b17687a39aabfb276718b8815fc5155953bb906cdfcf8cb2b0de478"
     )
-    # 生产默认必须对应已通过真实 NPU 公测和4组边界回归的完整精度版本。
+    # 生产默认必须对应已通过真实 NPU 验收的完整精度版本。
+    # R7 静态 K + constexpr 步长 + X_TRANS：14/14 真机正确性，公开两例设备对照。
+    # 历史平台50.26分属于7f6b7285；当前源码尚未提交官方评分。
     assert kernel.RUN_DOT_PRECISION == "fp32"
     assert kernel.RUN_BLOCK_SIZES == (64, 128, 32)
     assert (
         hashlib.sha256(
             Path(kernel.__file__).read_text(encoding="utf-8").encode()
         ).hexdigest()
-        == "0267bf201d47b9b4832a50ab46cac65a7462f15db7904733fa79e7256ff1e1da"
+        == "b9f61576d8a31e17a8753ab129272c580cd01623394ec237903f1b88efa8caf6"
     )
 
 
@@ -192,7 +194,12 @@ def test_configuration_refactor_reproduces_the_measured_selected_source():
         hashlib.sha256(generated.encode()).hexdigest()
         == "0267bf201d47b9b4832a50ab46cac65a7462f15db7904733fa79e7256ff1e1da"
     )
-    assert generated == Path(kernel.__file__).read_text(encoding="utf-8")
+    # 该用例校验 R3b 快照能否重现当时实测选定的源码；合入 X_TRANS 后
+    # 生产已前进，故与冻结归档比对，而不是与活的生产文件比对。
+    frozen = ROOT / ".narrafork/artifacts/chunk-state-solution.json"
+    assert generated == json.loads(frozen.read_text(encoding="utf-8"))["sources"][0][
+        "content"
+    ]
 
 
 def test_benchmark_logs_actual_matching_fields():

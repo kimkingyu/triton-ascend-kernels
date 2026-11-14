@@ -4,6 +4,7 @@
 - **适配硬件**：Atlas A2 系列推理/训练产品（如 Ascend 910B）
 - **编程语言**：Triton（基于 Triton-Ascend）
 - **交付团队**：kingkingyu
+- **当前实现**：R7 `x_trans`，源码 SHA-256 `b9f61576d8a31e17a8753ab129272c580cd01623394ec237903f1b88efa8caf6`；FP32、静态 K 上界、constexpr strides、无额外 shape 门槛的转置载入。向量小 chunk 候选、HF32 和混合精度均未采用。本版尚未官方提交或创建 Git 提交。
 
 ---
 
@@ -34,7 +35,7 @@ $$\mathrm{states}[c,h,d,n] = \sum_{k=0}^{L_c-1} x[s_c+k,\,h,\,d] \cdot \mathrm{s
 
 #### 昇腾 NPU 架构适配挑战
 1. **多核物理映射限制**：昇腾 AI Core 采用物理核强绑定模式，硬件逻辑块折叠机制（auto-blockify）对 Grid 的规整性与独立性要求严格。
-2. **计算单元分离与标量化陷阱**：昇腾 AI Core 内部由 Vector Core 与 Cube Core 组成。若在 `tl.dot` 中指定 `input_precision="ieee"`，编译器会将 f32×f32 矩阵乘退化为 Vector Core 甚至标量指令执行（Profiler 实测 `aiv_scalar_ratio` 高达 99.7%），无法利用 Cube 峰值算力；改用官方支持的 `"hf32"` 高精度模式可将 f32×f32 正确分派至 Cube Core。
+2. **计算单元与访存布局耦合**：昇腾 AI Core 内部由 Vector Core 与 Cube Core 组成。历史源码/编译配置曾观测到 `aiv_scalar_ratio` 约 99.7%，提示当时有标量或控制路径开销；不能据此断言所有 `input_precision="ieee"` 都会标量化，也不能认定改访存无收益。本版仍采用 IEEE FP32，转置载入后的收益以独立设备 profiler 对照为据。HF32 未采用，不能将硬件 eligible 字段当成已启用或提速证明。
 3. **片上内存（UB）容量约束**：Atlas A2 单核片上 Unified Buffer 约 192KB，若分块过大（如 $K=256$）极易触发 UB 溢出编译失败；必须精确计算双缓冲（double buffer）和 Tile 大小。
 4. **Varlen 尾块与空块保护**：连续批处理（Continuous Batching）场景中存在尾块不满（$L_c < C_s$）及零长度 chunk（$L_c = 0$），必须严格防止内存越界读写及动态分支中累加器未清零的问题。
 
@@ -122,7 +123,7 @@ def chunk_state_fwd(
 2. **分层分块（Tiling）映射**：
    - 输出空间按 `(headdim, dstate)` 划分 Tile；
    - Grid 维度组织为 `(pid_m_n, pid_c, pid_h)`，将独立的 chunk 和 head 映射到不同处理块；
-3. **严格的 IEEE / HiFloat32 浮点语义**：累加器保持在 FP32；中间衰减项 `delta = min(dA_last - dA_cs, 0.0)` 与 `exp` 均以单精度计算；
+3. **IEEE FP32 路径**：`tl.dot` 显式使用 `input_precision="ieee"`，乘加与累加器保持 FP32；中间衰减项 `delta = min(dA_last - dA_cs, 0.0)` 与 `exp` 均以单精度计算，不采用 HF32 或 BF16/FP16 中间降精度；
 4. **完备的边界防御与动态切分**：精确利用 `valid_k = k < length - offset` 动态掩码，确保尾 chunk  padding 区域不参与累加且不发生非法全局内存越界读。
 
 ---
@@ -131,14 +132,16 @@ def chunk_state_fwd(
 
 #### 优化思路与策略
 
-##### 策略一：Cube 算力激活与 `input_precision` 精度模式
-- **问题诊断**：在 Triton-Ascend 编译期，若指定 `tl.dot(..., input_precision="ieee")`，编译器因严格全精度 IEEE 约束会规避 Cube 单元，转而生成低吞吐的 Vector Core 标量化循环。
-- **优化方法**：采用昇腾官方原生推荐的 `input_precision="hf32"`。
-  - 依据昇腾官方标准（`opbase commercial_standard.md`），`HiFLOAT32` 属于官方认可的**浮点计算一等公民**，尾数位数达 19-bit，小值域阈值为 $2^{-12}$，远高于 BF16 的 $2^{-8}$。
-  - 该模式下，输入输入保持真 FP32，仅底层的乘加指令由 Cube Core 高效吞吐，完全符合任务书"乘加在 float32 中计算"的算法规范，兼顾 L1 精度要求与高计算吞吐。
+##### 策略一：精度模式选择（实测结论：保留 `ieee`）
 
-##### 策略二：动态循环上界与片上内存防溢出
-- **循环设计**：采用 `for offset in range(0, length, BLOCK_SIZE_K)`，以动态有效长度 $L_c$ 作为步进终点，对于填充 token（$k \ge L_c$）不发起无意义加载；
+- **任务书约束**：任务书要求"乘加与 `exp` 须在 float32 中计算"，因此乘加路径必须保持 FP32 语义。
+- **历史观察**：历史 HF32 对照比值为 0.998–1.018，未观察到明确加速；当时 profiler 的 `aic_mac_ratio=0.004`、`aiv_scalar_ratio=0.985` 只属于该源码和编译配置。计数器并非可直接相加的时间占比，也不能据此确认所有 IEEE dot 的 lowering 方式或断言访存优化无收益。
+- **当前决策**：保持 `input_precision="ieee"`，正式 run 固定 `RUN_DOT_PRECISION="fp32"`，不启用历史开发接口中保留的 BF16/FP16 实验分支。HF32 没有采用；1.55× / 1.67× 仅属于历史源码 `69dde64eb63dc48da6bde5c4ca312d43c76784d753f82e18d66f1abde2feb604` 的官方公开例 CLI 自测，本版尚无官方评分，不能据此宣称本版达标。
+- **证据边界**：`HF32 Eligible=YES` 不是启用 HF32 的证据。本版转置载入的本地设备加速仍在 IEEE FP32 路径上，不能反推具体硬件指令分派或隐藏测试表现。
+
+##### 策略二：静态 K 上界、动态掩码与 stride 特化
+- **循环设计**：本版采用 `for offset in range(0, chunk_size, BLOCK_SIZE_K)`，循环上界为静态容量，动态有效长度仅用于 `valid_k = k < length - offset`。尾部及超出有效长度的迭代通过 mask 禁止无效全局加载，零长度 chunk 则进入独立写零分支；不能将其描述为动态有效长度上界循环。
+- **地址参数**：16 个 stride 参数保留 `tl.constexpr`，`seqlen` 也保持 constexpr；`pid_c`、chunk 起止偏移保持 int64。动态 K 和运行时 stride 是独立对照候选，均未合入本版。
 - **Tile 尺寸选择**：
   - 基准 Tile：`BLOCK_SIZE_M = 64`，`BLOCK_SIZE_N = 128`，`BLOCK_SIZE_K = 32`。
   - 单核 UB 占用估算：
@@ -155,6 +158,14 @@ def chunk_state_fwd(
 ##### 策略四：GQA 跨核连续访存
 - 通过 `pid_h // (nheads // ngroups)` 计算组索引 $g(h)$；
 - 矩阵基址偏移 `b_ptr += start * stride_b_seqlen + g * stride_b_head`，充分利用连续 head 对共享 $B$ 切片的 NPU L2 Cache 命中。
+
+##### 策略五：`x` 的合并访存载入（本版主要收益来源）
+
+- **布局问题**：冻结基线按 `[BLOCK_M, BLOCK_K]` 载入 `x`，即 `x_ptr + m[:, None] * stride_x_hdim + k[None, :] * stride_x_seqlen`。连续 packed 输入的 tile 末维 `k` 跨越 `nheads * headdim` 个元素，不利于合并载入；这不等于已证明它是所有输入上的唯一瓶颈。
+- **优化方法**：统一改用 `x_ptr + k[:, None] * stride_x_seqlen + m[None, :] * stride_x_hdim`，按 `[BLOCK_K, BLOCK_M]` 载入后经 `tl.trans` 转回 `[BLOCK_M, BLOCK_K]` 参与原 IEEE dot。掩码同步改为 `valid_k[:, None] & (m[None, :] < hdim)`；`B`、缩放、累加与输出路径不变。
+- **边界与通用性**：本版没有额外 shape 门槛或回退分支，不要求末维连续、完整 K tile、M/N 整除。连续 `m` 时可合并访存，非连续输入仍按真实 stride 寻址；小 chunk 与不规则 M/N 由完整掩码保护。不读取测试编号、seed 或输入值进行调度，14/14 本地正确性通过也不等于所有隐藏形状已验证。
+- **本版实测**：相对冻结源码 `7f6b7285fd3af71ff2f073ef8d5d71a29691f2dc59db47b4275b53777e997750`，两条公开例设备 profiler 耗时从 5.734304 / 48.298826 ms 降至 0.134659 / 1.000918 ms，约 42.58× / 48.25×。这是本地设备对照，非官方 golden 加速比或分数；两例两轮中的最大基线漂移分别为 12.94% / 4.52%，历史高分基线仍保留。
+- **历史区别**：69dde 版本曾使用四项 constexpr 几何/步长门槛，其官方 CLI 1.5514× / 1.6727× 只属于历史版本，不能与本版无门槛方案或本地计时混用。
 
 ---
 
@@ -174,7 +185,7 @@ def chunk_state_fwd(
 ### 3.1 精度标准
 
 #### 验证标杆
-以任务书 `chunk_state_fwd_golden` 为基准实现（基于纯 PyTorch 在 FP32 下逐 chunk/head 进行高精度 einsum 累加）。
+以任务书 `chunk_state_fwd_golden` 为基准实现（基于纯 PyTorch 在 FP32 下逐 chunk/head 进行高精度 einsum 累加）。当前 [correctness-public.csv](.narrafork/artifacts/r7-evidence-001/r7-work-003/correctness-public.csv) 记录 `x_trans` 的 14/14 正确性检查通过，包括非法 GQA 比例拒绝、非连续输入及两条公开例；这是本地 NPU 检查，不是本版官方 CLI 或最终复审通过。下列商业精度比值与工程目标不能仅凭该 PASS 记录视作已逐项认证。
 
 #### 判定标准
 1. **商业 L1 级精度标准**：
@@ -202,4 +213,6 @@ def chunk_state_fwd(
 | Workload-4 | 8192 | 16 | 64 | 1 | 128 | TP=8 分片 Head 场景 | $> 1.2\times$ (目标 $> 30\times$) |
 | Workload-5 | 2048 | 32 | 128 | 8 | 128 | 大 HeadDim 场景 | $> 1.2\times$ (目标 $> 20\times$) |
 
-3. **测试规范**：所有测试用例在预热 10 次后采集连续 30 次同步执行取中位耗时，杜绝冷启动抖动。
+3. **目标测试规范**：后续验收计划预热 10 次后采集连续 30 次同步执行取中位耗时；这不是本次实际采样配置，也不能保证消除所有抖动。
+4. **本版实际证据与缺口**：[public-profile.csv](.narrafork/artifacts/r7-evidence-001/r7-work-003/public-profile.csv) 使用预热 3 次、每段 10 次设备 profiler 采样、两轮 baseline-before / candidate / baseline-after 对照，两条公开例完成有效对照；相对对象是冻结 7f6b 基线，不是官方 golden。[device-profile.csv](.narrafork/artifacts/r7-evidence-001/r7-work-003/device-profile.csv) 的七例集合只有五例形成有效性能对照；`main_k8` / `main_k16` 的本版正确性 PASS，但基线出现非有限输出，整套七例平均值被拒绝，不发布总体加速比，不能宣称全部性能通过。向量候选未合入，历史高分基线继续保留。
+5. **可追溯归档**：[r7-evidence-001.zip](.narrafork/artifacts/r7-evidence-001.zip)，SHA-256 `1b6f79f402bef6670592709a40c92e6f4291ee028bbf021c0054edfac406b5b3`。本版尚未官方提交，任务书相对 golden 的验收要求不能用这些本地相对基线结果替代。

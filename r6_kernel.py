@@ -145,9 +145,9 @@ if triton is not None:
                 weighted_b = b * scale[:, None]
                 # 输入输出全程 FP32；仅 Cube 乘加精度档在 ieee / hf32 间切换。
                 if HF32:
-                    acc += tl.dot(x, weighted_b, input_precision="hf32")
+                    acc = tl.dot(x, weighted_b, acc, input_precision="hf32")
                 else:
-                    acc += tl.dot(x, weighted_b, input_precision="ieee")
+                    acc = tl.dot(x, weighted_b, acc, input_precision="ieee")
                 x_ptrs += BLOCK_SIZE_K * stride_x_seqlen
                 b_ptrs += BLOCK_SIZE_K * stride_b_seqlen
                 dt_ptrs += BLOCK_SIZE_K * stride_dt_csize

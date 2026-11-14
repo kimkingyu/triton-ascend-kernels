@@ -15,7 +15,7 @@ try:
 except ImportError:
     import run_kernelbench as runner
 
-SOURCE_SHA256 = "0267bf201d47b9b4832a50ab46cac65a7462f15db7904733fa79e7256ff1e1da"
+SOURCE_SHA256 = "b9f61576d8a31e17a8753ab129272c580cd01623394ec237903f1b88efa8caf6"
 PHASES = ("demo-official-001", "chunk-official-001")
 PROTECTED = {"torch", "torch-npu", "triton-ascend", "numpy"}
 DEFAULT_BUNDLE = (

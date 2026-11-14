@@ -12,7 +12,13 @@ import time
 import zipfile
 from pathlib import Path
 
-from build_r4_candidates import HERE, R3B_SHA256, SPECS, candidate_records
+from build_r4_candidates import (
+    HERE,
+    R3B_SHA256,
+    SPECS,
+    candidate_records,
+    r3b_source_bytes,
+)
 from run_kernelbench import DEFAULT_CONFIG, prepare_run, validate_traces
 
 TOPIC_HASHES = {
@@ -53,9 +59,9 @@ def save(path, value):
 def validate_candidates(directory):
     directory = Path(directory).resolve()
     manifest = read_json(directory / "manifest.json")
-    baseline = (HERE / "kernel.py").read_bytes()
+    baseline = r3b_source_bytes()
     if hashlib.sha256(baseline).hexdigest() != R3B_SHA256:
-        raise ValueError("Local frozen-source identity changed")
+        raise ValueError("Frozen R3b baseline identity changed")
     expected = candidate_records(baseline.decode("utf-8"))
     records = manifest.get("candidates", [])
     if manifest.get("baseline_source_sha256") != R3B_SHA256 or len(records) != 6:
