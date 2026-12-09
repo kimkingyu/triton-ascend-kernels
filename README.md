@@ -1,4 +1,11 @@
-# Mamba-2 chunk_state_fwd：FP32 完整精度 + 合并访存优化版
+# 昇腾 NPU 算子开发
+
+| 项目 | 实现 | 源码 |
+| --- | --- | --- |
+| Mamba-2 分块状态算子 | Triton-Ascend | [kernel.py](kernel.py) |
+| [QuantMatmulReluQuant](quant-matmul-relu-quant/) | Ascend C Cube + Vector 融合量化 | [kernel.asc](quant-matmul-relu-quant/kernel.asc) |
+
+## Mamba-2 chunk_state_fwd：FP32 完整精度 + 合并访存优化版
 
 当前生产采用 **R7 `x_trans`：FP32 dot/scale/累加/输出，tile `(64,128,32)`，静态 K 上界、constexpr strides**。源码 SHA-256 为 `b9f61576d8a31e17a8753ab129272c580cd01623394ec237903f1b88efa8caf6`，与真实 NPU 对照中的候选字节一致。只改变 `x` 的载入布局，不增加 shape 门槛；没有采用向量小 chunk 分支、HF32 或混合精度。
 
